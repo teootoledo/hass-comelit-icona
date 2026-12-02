@@ -44,6 +44,59 @@ from .const import (
 
 _LOGGER = logging.getLogger(__name__)
 
+# The device web server is small and fragile, especially on Wi-Fi monitors: it
+# drops idle keep-alive connections (a reused connection then fails with
+# "Server disconnected") and needs a while to write a backup archive. Use one
+# connection per request, per-request timeouts, and a few retries per step.
+_WEB_RETRIES = 3
+_WEB_RETRY_DELAY = 2.0
+_BACKUP_WAIT = 30.0  # seconds to wait for a freshly created backup to appear
+_BACKUP_POLL = 2.0
+
+
+def _web_session() -> aiohttp.ClientSession:
+    """Return a session tuned for the device web UI (no connection reuse)."""
+    return aiohttp.ClientSession(
+        connector=aiohttp.TCPConnector(force_close=True, limit=1),
+        timeout=aiohttp.ClientTimeout(total=None, connect=10, sock_read=30),
+    )
+
+
+async def _web_request(
+    session: aiohttp.ClientSession,
+    method: str,
+    url: str,
+    *,
+    step: str,
+    binary: bool = False,
+    **kwargs,
+) -> tuple[int, str | bytes]:
+    """Run one web UI request with retries; return ``(status, body)``.
+
+    Raises the last ``aiohttp.ClientError``/``TimeoutError`` once the retries
+    are exhausted, so callers keep their existing error handling.
+    """
+    last_err: Exception | None = None
+    for attempt in range(1, _WEB_RETRIES + 1):
+        try:
+            async with session.request(method, url, **kwargs) as resp:
+                body = await (resp.read() if binary else resp.text())
+                return resp.status, body
+        except (aiohttp.ClientError, TimeoutError) as err:
+            last_err = err
+            _LOGGER.debug(
+                "Web UI %s failed (attempt %s/%s): %s",
+                step,
+                attempt,
+                _WEB_RETRIES,
+                err,
+            )
+            if attempt < _WEB_RETRIES:
+                await asyncio.sleep(_WEB_RETRY_DELAY * attempt)
+    assert last_err is not None
+    raise last_err
+
+
 # users.cfg field indices used by the web UI's update.html endpoint.
 _FIELD_TYPE = 5  # 1=Internal Unit, 2=Apps, 3=Phone
 _FIELD_NAME = 6
@@ -72,9 +125,8 @@ async def provision_dedicated_user(
     Returns the 32-character user token, or ``None`` on failure.
     """
     base_url = f"http://{host}:{web_port}"
-    timeout = aiohttp.ClientTimeout(total=60, connect=10)
 
-    async with aiohttp.ClientSession(timeout=timeout) as session:
+    async with _web_session() as session:
         if not await _login(session, base_url, password):
             return None
 
@@ -117,27 +169,29 @@ async def provision_dedicated_user(
     return token
 
 
-async def _login(
-    session: aiohttp.ClientSession, base_url: str, password: str
-) -> bool:
+async def _login(session: aiohttp.ClientSession, base_url: str, password: str) -> bool:
     """Establish an IP-based session with the device web UI."""
     headers = {
         "Content-Type": "application/x-www-form-urlencoded",
         "Referer": f"{base_url}/",
     }
     try:
-        async with session.post(
-            f"{base_url}/do-login.html", data={"l-pwd": password}, headers=headers
-        ) as resp:
-            body = await resp.text()
-    except aiohttp.ClientError as err:
+        status, body = await _web_request(
+            session,
+            "POST",
+            f"{base_url}/do-login.html",
+            step="login",
+            data={"l-pwd": password},
+            headers=headers,
+        )
+    except (aiohttp.ClientError, TimeoutError) as err:
         _LOGGER.error("Web UI login request failed: %s", err)
         return False
 
-    if resp.status != 200:
+    if status != 200:
         _LOGGER.error(
             "Web UI login failed with status %s - check the device password",
-            resp.status,
+            status,
         )
         return False
     if not any(marker in body for marker in WEB_LOGIN_OK_MARKERS):
@@ -164,38 +218,60 @@ async def _fetch_user_map(
         "X-Requested-With": "XMLHttpRequest",
         "Referer": f"{base_url}/config-backup.html",
     }
+    step = "backup listing"
     try:
-        async with session.post(
-            f"{base_url}/create-backup.html", headers=headers
-        ) as resp:
-            created = await resp.text()
+        _, page = await _web_request(
+            session, "GET", f"{base_url}/config-backup.html", step=step
+        )
+        before = set(re.findall(r"([0-9]+\.tar\.gz)", page))
+
+        step = "backup creation"
+        _, created = await _web_request(
+            session,
+            "POST",
+            f"{base_url}/create-backup.html",
+            step=step,
+            headers=headers,
+        )
         if not any(marker in created for marker in WEB_BACKUP_OK_MARKERS):
             # Localised confirmation again - judge this on the download below.
             _LOGGER.debug(
                 "Backup confirmation not recognised (device language?); "
                 "continuing to the backup listing"
             )
-        await asyncio.sleep(2)  # give the device a moment to write the file
 
-        async with session.get(f"{base_url}/config-backup.html") as resp:
-            page = await resp.text()
-        backups = sorted(re.findall(r"([0-9]+\.tar\.gz)", page))
+        # Wait until the new archive shows up instead of a fixed pause: slower
+        # monitors take several seconds to write it.
+        step = "backup listing"
+        backups: list[str] = []
+        waited = 0.0
+        while waited <= _BACKUP_WAIT:
+            await asyncio.sleep(_BACKUP_POLL)
+            waited += _BACKUP_POLL
+            _, page = await _web_request(
+                session, "GET", f"{base_url}/config-backup.html", step=step
+            )
+            backups = sorted(re.findall(r"([0-9]+\.tar\.gz)", page))
+            if set(backups) - before:
+                break
         if not backups:
             _LOGGER.error(
                 "No backup file found on the device - the web password is "
                 "probably wrong, or the backup could not be created"
             )
             return None
+        if not set(backups) - before:
+            _LOGGER.debug("No new backup appeared; using the newest existing one")
 
-        async with session.get(f"{base_url}/{backups[-1]}") as resp:
-            data = await resp.read()
-    except aiohttp.ClientError as err:
-        _LOGGER.error("Backup download failed: %s", err)
+        step = "backup download"
+        _, data = await _web_request(
+            session, "GET", f"{base_url}/{backups[-1]}", step=step, binary=True
+        )
+    except (aiohttp.ClientError, TimeoutError) as err:
+        _LOGGER.error("Backup download failed during %s: %s", step, err)
         return None
 
-    return await asyncio.get_running_loop().run_in_executor(
-        None, _parse_user_map, data
-    )
+    return await asyncio.get_running_loop().run_in_executor(None, _parse_user_map, data)
 
 
 def _parse_user_map(backup_data: bytes) -> dict[str, dict] | None:
