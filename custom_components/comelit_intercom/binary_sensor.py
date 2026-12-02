@@ -49,8 +49,8 @@ class ComelitConnectivitySensor(ComelitEntity, BinarySensorEntity):
 
     @property
     def is_on(self) -> bool:
-        """Return True when the last poll succeeded."""
-        return self.coordinator.last_update_success
+        """Return True while the shared local connection to the device is up."""
+        return self.coordinator.shared_client is not None
 
     @property
     def available(self) -> bool:

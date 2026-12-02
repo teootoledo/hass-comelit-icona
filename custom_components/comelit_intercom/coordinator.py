@@ -84,6 +84,13 @@ _KEEPALIVE_INTERVAL = 120
 # (network blip, reboot); we keep retrying (5s → … → 60s cap) until it's back.
 _RECONNECT_BACKOFF_START = 5
 _RECONNECT_BACKOFF_MAX = 60
+# Wi-Fi monitors in "building" mode (e.g. 6741W, DIP S3-1 OFF) switch Wi-Fi off
+# between calls and only wake on a bus call or a screen touch. A ring must be
+# caught within seconds, so while the port is closed we only probe it with a
+# bare TCP connect (timeout + pause = one probe about every 3 s) and run the full
+# connect once it opens.
+_WAKE_PROBE_TIMEOUT = 2.0
+_WAKE_PROBE_INTERVAL = 1
 _CACHE_VERSION = 1
 _CACHE_SAVE_DELAY = 10
 
@@ -168,6 +175,7 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Last good configuration, so setup can proceed when the device is
         # unreachable at startup (Wi-Fi monitors such as the 6741W stop
         # answering on the LAN while idle; see async_load_cache).
+        self._config_stale = False
         self._cache: Store[dict[str, Any]] = Store(
             hass, _CACHE_VERSION, f"{DOMAIN}.{entry.entry_id}.cache"
         )
@@ -236,6 +244,7 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 raise UpdateFailed("Failed to get configuration from device")
 
             self.vip_config = config["vip"]
+            self._config_stale = False
             data = self._data_from_vip(self.vip_config)
             self._cache.async_delay_save(
                 lambda: {"vip": self.vip_config, "server_info": self.server_info},
@@ -247,6 +256,13 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # Re-raise auth errors
             raise
         except Exception as err:
+            if self.data:
+                # A sleeping Wi-Fi monitor is unreachable most of the time. Keep
+                # the entities available on the last known config; the
+                # connectivity sensor reports the link state.
+                _LOGGER.debug("Config refresh skipped, device unreachable: %s", err)
+                self._config_stale = True
+                return self.data
             _LOGGER.error("Error communicating with Comelit device: %s", err)
             raise UpdateFailed(f"Error communicating with device: {err}") from err
         finally:
@@ -276,6 +292,7 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return None
         self.vip_config = cached["vip"]
         self.server_info = cached.get("server_info") or {}
+        self._config_stale = True
         return self._data_from_vip(self.vip_config)
 
     # --- shared connection lifecycle ----------------------------------------
@@ -441,7 +458,8 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         # Setup may have started from the cache while the device slept: now
         # that it answers, refresh the configuration right away.
-        if not self.last_update_success or not self.server_info:
+        self.async_update_listeners()  # connectivity sensor: link up
+        if self._config_stale or not self.last_update_success or not self.server_info:
             self.hass.async_create_task(self.async_request_refresh())
 
     async def _authenticate(self, client: SharedIconaClient) -> None:
@@ -794,6 +812,7 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if old is not None:
                 with contextlib.suppress(Exception):
                     await old.disconnect()
+            self.async_update_listeners()  # connectivity sensor: link down
 
             # Retry indefinitely with backoff. The panel can be unreachable or
             # degraded (dropping connections) for a while — e.g. after a network
@@ -803,11 +822,29 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # entry unload (_shutdown).
             backoff = _RECONNECT_BACKOFF_START
             attempt = 0
+            asleep_since: float | None = None
             while not self._shutdown:
+                if not await self._port_open():
+                    if asleep_since is None:
+                        asleep_since = time.monotonic()
+                        _LOGGER.info(
+                            "Intercom %s:%s not reachable (asleep?); probing until it wakes",
+                            self.host,
+                            self.port,
+                        )
+                    await asyncio.sleep(_WAKE_PROBE_INTERVAL)
+                    continue
+                if asleep_since is not None:
+                    _LOGGER.info(
+                        "Intercom port open after %.0fs; connecting",
+                        time.monotonic() - asleep_since,
+                    )
+                    asleep_since = None
                 attempt += 1
                 try:
                     await self._connect_shared()
                     _LOGGER.info("Shared connection re-established (after %d attempt(s))", attempt)
+                    self.async_update_listeners()
                     return
                 except Exception as err:  # noqa: BLE001
                     # Drop any half-open client from the failed attempt.
@@ -826,6 +863,20 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     backoff = min(backoff * 2, _RECONNECT_BACKOFF_MAX)
         finally:
             self._reconnecting = False
+
+    async def _port_open(self) -> bool:
+        """Bare TCP connect to the ICONA port; True when the device is awake."""
+        try:
+            _reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(self.host, self.port),
+                timeout=_WAKE_PROBE_TIMEOUT,
+            )
+        except (OSError, TimeoutError):
+            return False
+        writer.close()
+        with contextlib.suppress(Exception):
+            await writer.wait_closed()
+        return True
 
     async def async_stop_shared(self) -> None:
         """Disconnect the shared client (on unload)."""

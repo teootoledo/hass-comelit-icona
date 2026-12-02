@@ -9,6 +9,7 @@ push notification.
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import logging
 import time
@@ -24,8 +25,9 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.storage import Store
 
-from .const import CONF_ENABLE_AUDIO
+from .const import CONF_ENABLE_AUDIO, DOMAIN
 from .coordinator import ComelitDataUpdateCoordinator
 from .entity import ComelitEntity
 from .events import address_matches
@@ -39,6 +41,10 @@ _SNAPSHOT_TTL = 8.0
 # snapshot before giving up and serving whatever's cached. The inbound preview
 # sequence takes a few seconds to yield the first frame.
 _RING_SNAPSHOT_WAIT = 9.0
+# The last still is kept on disk so a sleeping Wi-Fi monitor (unreachable
+# between calls) still shows the latest visitor, also after an HA restart.
+_STILL_STORE_VERSION = 1
+_STILL_SAVE_DELAY = 5
 
 
 async def async_setup_entry(
@@ -97,9 +103,20 @@ class ComelitEntranceCamera(ComelitEntity, Camera):
         # of the last cached one. `_ring_deadline` bounds the wait window.
         self._ring_event: asyncio.Event | None = None
         self._ring_deadline = 0.0
+        self._still_store: Store[dict[str, Any]] = Store(
+            coordinator.hass,
+            _STILL_STORE_VERSION,
+            f"{DOMAIN}.{coordinator.entry.entry_id}.still_{entrance_address}",
+        )
 
     async def async_added_to_hass(self) -> None:
-        """Wire ring + fresh-snapshot signals."""
+        """Wire ring + fresh-snapshot signals and restore the last still."""
+        await super().async_added_to_hass()
+        with contextlib.suppress(Exception):
+            stored = await self._still_store.async_load()
+            if stored and stored.get("jpeg"):
+                self._image = base64.b64decode(stored["jpeg"])
+                self._image_ts = 0.0  # stale: refreshed when the device is up
         self.async_on_remove(
             async_dispatcher_connect(
                 self.hass,
@@ -136,6 +153,7 @@ class ComelitEntranceCamera(ComelitEntity, Camera):
             return
         self._image = jpeg
         self._image_ts = time.monotonic()
+        self._save_still()
         if self._ring_event is not None:
             self._ring_event.set()
         self.async_write_ha_state()
@@ -162,8 +180,21 @@ class ComelitEntranceCamera(ComelitEntity, Camera):
                     await asyncio.wait_for(ev.wait(), timeout=remaining)
         if self._image and (time.monotonic() - self._image_ts) < _SNAPSHOT_TTL:
             return self._image
+        if self.coordinator.shared_client is None:
+            # Device asleep/unreachable: a video call cannot start, so serve
+            # the last still instead of failing.
+            return self._image
         await self._refresh()
         return self._image
+
+    @callback
+    def _save_still(self) -> None:
+        image = self._image
+        if image:
+            self._still_store.async_delay_save(
+                lambda: {"jpeg": base64.b64encode(image).decode()},
+                _STILL_SAVE_DELAY,
+            )
 
     async def _refresh(self, force: bool = False) -> None:
         if self._lock.locked():
@@ -180,4 +211,5 @@ class ComelitEntranceCamera(ComelitEntity, Camera):
             if image:
                 self._image = image
                 self._image_ts = time.monotonic()
+                self._save_still()
                 self.async_write_ha_state()
