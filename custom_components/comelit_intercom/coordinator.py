@@ -26,6 +26,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.entity import DeviceInfo
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .comelit_client import IconaBridgeClient
@@ -83,6 +84,8 @@ _KEEPALIVE_INTERVAL = 120
 # (network blip, reboot); we keep retrying (5s → … → 60s cap) until it's back.
 _RECONNECT_BACKOFF_START = 5
 _RECONNECT_BACKOFF_MAX = 60
+_CACHE_VERSION = 1
+_CACHE_SAVE_DELAY = 10
 
 
 def _frcg_retry_pause(tries: int) -> float:
@@ -162,6 +165,12 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._frcg_task: asyncio.Task[None] | None = None
         self._frcg_open_failures = 0
         self.face_params: dict[str, Any] = {}
+        # Last good configuration, so setup can proceed when the device is
+        # unreachable at startup (Wi-Fi monitors such as the 6741W stop
+        # answering on the LAN while idle; see async_load_cache).
+        self._cache: Store[dict[str, Any]] = Store(
+            hass, _CACHE_VERSION, f"{DOMAIN}.{entry.entry_id}.cache"
+        )
 
         # Live-video/snapshot manager reuses the shared connection's CTPP.
         self.stream = ComelitStreamManager(
@@ -227,15 +236,12 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 raise UpdateFailed("Failed to get configuration from device")
 
             self.vip_config = config["vip"]
-            user_params = self.vip_config.get("user-parameters", {})
-            doors = user_params.get("opendoor-address-book", [])
-            actuators = user_params.get("actuator-address-book", [])
-
-            return {
-                "doors": doors,
-                "actuators": actuators,
-                "vip": self.vip_config,
-            }
+            data = self._data_from_vip(self.vip_config)
+            self._cache.async_delay_save(
+                lambda: {"vip": self.vip_config, "server_info": self.server_info},
+                _CACHE_SAVE_DELAY,
+            )
+            return data
 
         except ConfigEntryAuthFailed:
             # Re-raise auth errors
@@ -246,6 +252,31 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         finally:
             # Always close the (config-only) connection after update
             await self.client.shutdown()
+
+    @staticmethod
+    def _data_from_vip(vip: dict[str, Any]) -> dict[str, Any]:
+        """Build the coordinator data (doors, actuators) from a vip config."""
+        user_params = vip.get("user-parameters", {})
+        return {
+            "doors": user_params.get("opendoor-address-book", []),
+            "actuators": user_params.get("actuator-address-book", []),
+            "vip": vip,
+        }
+
+    async def async_load_cache(self) -> dict[str, Any] | None:
+        """Restore the last good configuration, or ``None`` if there is none.
+
+        Lets setup continue when the device does not answer at startup: the
+        entities come up from the cached doors/actuators, cloud ring fallback
+        starts, and the shared connection keeps retrying in the background
+        until the device wakes up.
+        """
+        cached = await self._cache.async_load()
+        if not cached or not cached.get("vip"):
+            return None
+        self.vip_config = cached["vip"]
+        self.server_info = cached.get("server_info") or {}
+        return self._data_from_vip(self.vip_config)
 
     # --- shared connection lifecycle ----------------------------------------
 
@@ -407,6 +438,11 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Face-recognition notifications (optional, never fatal): its own
         # background task, so a monitor without FRCG can't delay or break rings.
         self._start_frcg(client)
+
+        # Setup may have started from the cache while the device slept: now
+        # that it answers, refresh the configuration right away.
+        if not self.last_update_success or not self.server_info:
+            self.hass.async_create_task(self.async_request_refresh())
 
     async def _authenticate(self, client: SharedIconaClient) -> None:
         """Authenticate the shared client via an inline UAUT access request."""

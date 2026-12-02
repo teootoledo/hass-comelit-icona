@@ -7,6 +7,7 @@ import logging
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ConfigEntryNotReady
 
 from .const import (
     CONF_ENABLE_AUDIO,
@@ -53,8 +54,23 @@ async def async_setup_entry(hass: HomeAssistant, entry: ComelitConfigEntry) -> b
 
     coordinator = ComelitDataUpdateCoordinator(hass, entry)
 
-    # Fetch initial data (raises ConfigEntryNotReady on failure)
-    await coordinator.async_config_entry_first_refresh()
+    # Fetch initial data. Wi-Fi monitors (e.g. 6741W) stop answering on the
+    # LAN while idle, so after an HA restart the device may be unreachable for
+    # a long time. If a previous run cached the configuration, start from it:
+    # the entities come up, cloud ring fallback starts, and the shared
+    # connection keeps retrying until the device wakes up.
+    try:
+        await coordinator.async_config_entry_first_refresh()
+    except ConfigEntryNotReady as err:
+        cached = await coordinator.async_load_cache()
+        if cached is None:
+            raise
+        _LOGGER.warning(
+            "Intercom not reachable at startup (%s); starting from the cached "
+            "configuration and connecting when it wakes up",
+            err,
+        )
+        coordinator.async_set_updated_data(cached)
 
     # Store the coordinator on the config entry (modern runtime_data pattern)
     entry.runtime_data = coordinator
