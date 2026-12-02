@@ -35,6 +35,10 @@ SOURCE_NONE = "none"
 
 # How long to wait for the local path to attach before considering fallback.
 _LOCAL_GRACE_SECONDS = 20
+# The cloud (FCM) path stays on next to the local one: Wi-Fi monitors in
+# building mode are offline between calls, and the same ring can then arrive
+# both ways. A ring from the other source within this window is a duplicate.
+_RING_DEDUP_SECONDS = 30
 
 
 def signal_source(entry_id: str) -> str:
@@ -94,6 +98,7 @@ class ComelitEventsManager:
         # listener is paused, but that is expected and must NOT trigger the
         # cloud fallback.
         self._paused_for_video = False
+        self._last_ring: tuple[float, str] | None = None
 
     @property
     def source(self) -> str:
@@ -212,10 +217,14 @@ class ComelitEventsManager:
         if local_ok:
             self._local_down_since = None
             new_source = SOURCE_LOCAL
-            if self._fcm_started:
-                _LOGGER.info("Local events registered; stopping cloud fallback")
-                await self._fcm.async_stop()
-                self._fcm_started = False
+            # Keep the cloud path running and use this awake window to (re)enroll
+            # its token, so rings still arrive once the device sleeps again.
+            if self._fcm is not None:
+                if not self._fcm_started:
+                    self._fcm_started = True
+                    self.hass.async_create_task(self._start_cloud())
+                else:
+                    self.hass.async_create_task(self._fcm.async_ensure_enrolled())
         else:
             # Debounce transient local outages (e.g. a shared-connection
             # reconnect briefly detaches the listener) so the source doesn't
@@ -238,6 +247,12 @@ class ComelitEventsManager:
             )
         self._set_source(new_source)
 
+    async def _start_cloud(self) -> None:
+        """Start the FCM listener (it enrolls itself if needed)."""
+        await self._fcm.async_start()
+        if not self._fcm._started:
+            self._fcm_started = False  # retry on the next evaluation
+
     def _set_source(self, source: str) -> None:
         if source != self._source:
             self._source = source
@@ -257,6 +272,16 @@ class ComelitEventsManager:
     def _handle_ring(self, payload: dict[str, Any]) -> None:
         """Common entry point for both local and cloud rings."""
         payload.setdefault("source", self._source)
+        now = self.hass.loop.time()
+        last = self._last_ring
+        if (
+            last is not None
+            and now - last[0] < _RING_DEDUP_SECONDS
+            and last[1] != payload["source"]
+        ):
+            _LOGGER.debug("Duplicate ring from %s ignored", payload["source"])
+            return
+        self._last_ring = (now, payload["source"])
         payload.setdefault("event_type", "ring")
         payload["doorbell"] = self._doorbell_name(payload.get("caller"))
         _LOGGER.info(

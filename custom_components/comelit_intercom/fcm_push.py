@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
@@ -76,6 +77,15 @@ class ComelitPushManager:
         self._store: Store = Store(
             hass, STORAGE_VERSION, f"{STORAGE_KEY_FCM}_{entry.entry_id}"
         )
+        # FCM token last enrolled with the intercom. A sleeping Wi-Fi monitor
+        # is only reachable for short windows, so we enroll whenever it is
+        # awake and the token differs, instead of only at start-up.
+        self._enrolled_store: Store = Store(
+            hass, STORAGE_VERSION, f"{STORAGE_KEY_FCM}_{entry.entry_id}_enrolled"
+        )
+        self._enrolled_token: str | None = None
+        self._enrolled_at = 0.0  # wall clock of the last successful enroll
+        self._enroll_lock = asyncio.Lock()
         self._client: Any | None = None  # FcmPushClient
         self._fcm_token: str | None = None
         self._cancel_reenroll = None
@@ -117,6 +127,9 @@ class ComelitPushManager:
             return
 
         creds = await self._store.async_load()
+        enrolled = await self._enrolled_store.async_load() or {}
+        self._enrolled_token = enrolled.get("token")
+        self._enrolled_at = float(enrolled.get("ts") or 0)
 
         fcm_config = FcmRegisterConfig(
             project_id=FCM_PROJECT_ID,
@@ -148,7 +161,8 @@ class ComelitPushManager:
         self._started = True
         _LOGGER.info("Comelit FCM listener started")
 
-        await self._enroll()
+        if not self.enrolled:
+            await self._enroll()
         self._schedule_reenroll()
 
     async def async_stop(self) -> None:
@@ -163,9 +177,33 @@ class ComelitPushManager:
                 _LOGGER.debug("Error stopping FCM client: %s", err)
         self._started = False
 
-    async def _on_credentials_updated(self, creds: dict) -> None:
-        """Persist refreshed FCM credentials."""
-        await self._store.async_save(creds)
+    def _on_credentials_updated(self, creds: dict) -> None:
+        """Persist refreshed FCM credentials.
+
+        firebase-messaging calls this synchronously (an async def here was
+        never awaited, so credentials were lost and every restart registered
+        a new FCM token that the intercom did not know).
+        """
+        self._store.async_delay_save(lambda: creds, 0)
+
+    @property
+    def enrolled(self) -> bool:
+        """True when the current FCM token was enrolled recently enough.
+
+        The periodic re-enroll keeps the registration fresh on an always-on
+        device; a sleeping one is re-enrolled on the first wake after the
+        interval.
+        """
+        return (
+            bool(self._fcm_token)
+            and self._fcm_token == self._enrolled_token
+            and time.time() - self._enrolled_at < PUSH_REENROLL_INTERVAL
+        )
+
+    async def async_ensure_enrolled(self) -> None:
+        """Enroll the current token if the intercom does not have it yet."""
+        if self._started and not self.enrolled:
+            await self._enroll()
 
     def _schedule_reenroll(self) -> None:
         self._cancel_reenroll = async_call_later(
@@ -182,8 +220,12 @@ class ComelitPushManager:
 
     async def _enroll(self) -> None:
         """Tell the intercom to push ring events to our FCM token."""
-        if not self._fcm_token:
+        if not self._fcm_token or self._enroll_lock.locked():
             return
+        async with self._enroll_lock:
+            await self._enroll_locked()
+
+    async def _enroll_locked(self) -> None:
         vip = self._vip_config_provider() or {}
         apt_address = vip.get("apt-address")
         apt_subaddress = vip.get("apt-subaddress", 0)
@@ -206,6 +248,11 @@ class ComelitPushManager:
             )
             if code == 200:
                 _LOGGER.info("Push token enrolled with intercom")
+                self._enrolled_token = self._fcm_token
+                self._enrolled_at = time.time()
+                await self._enrolled_store.async_save(
+                    {"token": self._fcm_token, "ts": self._enrolled_at}
+                )
             else:
                 _LOGGER.error("Push enroll returned code %s", code)
         except Exception as err:  # noqa: BLE001

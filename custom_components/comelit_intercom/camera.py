@@ -45,6 +45,9 @@ _RING_SNAPSHOT_WAIT = 9.0
 # between calls) still shows the latest visitor, also after an HA restart.
 _STILL_STORE_VERSION = 1
 _STILL_SAVE_DELAY = 5
+# A cloud ring means the monitor just woke up; give the wake probe this long to
+# bring the local link up before grabbing the still.
+_CLOUD_RING_LINK_WAIT = 15.0
 
 
 async def async_setup_entry(
@@ -136,9 +139,15 @@ class ComelitEntranceCamera(ComelitEntity, Camera):
     def _handle_ring(self, payload: dict[str, Any]) -> None:
         caller = payload.get("caller") or ""
         if payload.get("source") == "cloud":
-            # Cloud fallback: the local connection is down, so there's no
-            # inbound call to snapshot from — use the on-demand outbound grab.
-            self.hass.async_create_task(self._refresh(force=True))
+            # Cloud ring: the local link is (still) down, so there's no inbound
+            # call to snapshot from. The monitor is awake now, so wait for the
+            # link and then do the on-demand outbound grab. Arm the wait window
+            # so a notification's camera_proxy fetch gets that still.
+            self._ring_event = asyncio.Event()
+            self._ring_deadline = (
+                time.monotonic() + _CLOUD_RING_LINK_WAIT + _RING_SNAPSHOT_WAIT
+            )
+            self.hass.async_create_task(self._refresh_after_cloud_ring())
         elif address_matches(caller, self._entrance):
             # Local ring: the coordinator runs the inbound preview and pushes a
             # fresh still. Arm the wait window so a notification's camera_proxy
@@ -186,6 +195,19 @@ class ComelitEntranceCamera(ComelitEntity, Camera):
             return self._image
         await self._refresh()
         return self._image
+
+    async def _refresh_after_cloud_ring(self) -> None:
+        deadline = time.monotonic() + _CLOUD_RING_LINK_WAIT
+        while (
+            self.coordinator.shared_client is None and time.monotonic() < deadline
+        ):
+            await asyncio.sleep(0.5)
+        try:
+            if self.coordinator.shared_client is not None:
+                await self._refresh(force=True)
+        finally:
+            if self._ring_event is not None:
+                self._ring_event.set()
 
     @callback
     def _save_still(self) -> None:
